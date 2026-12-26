@@ -16,9 +16,16 @@ export interface Pixels {
   height: number;
 }
 
+export interface ReadOptions {
+  /** The image is shrunk to this before looking for text. Larger finds smaller text, slower. */
+  maxSide: number;
+  /** Reads at most this many lines, largest first. */
+  maxLines: number;
+}
+
 export type WorkerRequest =
   | { kind: 'load'; detUrl: string; recUrl: string }
-  | { kind: 'read'; id: number; image: Pixels };
+  | { kind: 'read'; id: number; image: Pixels; options: ReadOptions };
 
 export type WorkerResponse =
   | { kind: 'progress'; fraction: number }

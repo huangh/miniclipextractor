@@ -67,7 +67,8 @@ self.onmessage = async ({ data }: MessageEvent<WorkerRequest>) => {
   }
   try {
     if (!models) throw new Error('The text reader is not loaded');
-    reply({ kind: 'lines', id: data.id, lines: await readText(data.image, models.det, models.rec) });
+    const lines = await readText(data.image, models.det, models.rec, data.options);
+    reply({ kind: 'lines', id: data.id, lines });
   } catch (error) {
     reply({ kind: 'read-failed', id: data.id, message: describe(error) });
   }

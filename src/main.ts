@@ -1,9 +1,20 @@
 import { cameraAlreadyAllowed, CameraError, guideRegion, openCamera } from './camera';
-import { newCapture, toOutputString, type Capture, type Evidence, type FilledSlot } from './capture';
-import { extractTypes } from './extract';
+import {
+  newCapture,
+  toOutputString,
+  type Capture,
+  type Evidence,
+  type FilledSlot,
+  type NumbersCapture,
+  type TextCapture,
+} from './capture';
+import { extractConfigs } from './extract/configs';
+import { parseNumber, rangeLabel } from './extract/numbers';
+import { toSections } from './extract/sections';
 import { Tracker } from './extract/tracker';
 import type { Reading } from './extract/types';
 import { TextReader } from './ocr/reader';
+import type { ReadOptions, TextLine } from './ocr/types';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const screens = ['start', 'scan', 'result'] as const;
@@ -14,15 +25,24 @@ const typeSelect = $<HTMLSelectElement>('type');
 const openButton = $<HTMLButtonElement>('open-camera');
 const shutter = $<HTMLButtonElement>('shutter');
 
+/** Fast enough to repeat while the camera is live. */
+const LIVE: ReadOptions = { maxSide: 640, maxLines: 12 };
+/** Finds small print; used once per text capture. */
+const DETAILED: ReadOptions = { maxSide: 1280, maxLines: 80 };
+/** A text capture uses the sharpest of this many frames. */
+const FRAMES_PER_TEXT_CAPTURE = 6;
+
 const reader = new TextReader();
 const tracker = new Tracker();
 const frame = document.createElement('canvas');
 const frameContext = frame.getContext('2d', { willReadFrequently: true })!;
 
-let capture: Capture = newCapture(extractTypes[0]);
+let capture: Capture = newCapture(extractConfigs[0]);
 let stream: MediaStream | null = null;
 /** Changes whenever scanning starts or stops, so a stale loop knows to quit. */
 let scanId = 0;
+/** Set by the capture button, and picked up by the loop between frames. */
+let textCaptureRequested = false;
 /** The clearest frame so far for each number in view. */
 const bestFrames = new Map<string, { confidence: number; evidence: Evidence }>();
 let imageUrls: string[] = [];
@@ -37,22 +57,24 @@ function showStartError(message: string) {
   $('start-error').hidden = !message;
 }
 
-const nextSlot = () => capture.type.slots.find((slot) => !capture.slots[slot.key]);
-const takenValues = () =>
-  Object.values(capture.slots).flatMap((slot) => (slot?.value ? [slot.value] : []));
+const nextSlot = ({ config, slots }: NumbersCapture) => config.slots.find((slot) => !slots[slot.key]);
 
 // --- Scanning ---------------------------------------------------------------
 
 async function startScan() {
   showStartError('');
   openButton.disabled = true;
-  capture = newCapture(extractTypes.find((t) => t.id === typeSelect.value) ?? extractTypes[0]);
+  capture = newCapture(
+    extractConfigs.find((config) => config.id === typeSelect.value) ?? extractConfigs[0],
+  );
   tracker.reset();
   bestFrames.clear();
+  textCaptureRequested = false;
+  guide.classList.remove('found');
   const id = ++scanId;
   show('scan');
   status.textContent = 'Starting camera…';
-  renderSlots();
+  renderScanPanel();
   try {
     const opened = await openCamera(video);
     if (id !== scanId) {
@@ -65,22 +87,22 @@ async function startScan() {
       if (id === scanId) backToStart('The camera stopped. Start it again to continue.');
     });
     setUpZoom(track);
-    renderSlots();
+    renderScanPanel();
     reader.onProgress = (fraction) => {
       if (id === scanId) {
-        status.textContent = `Loading the number reader… ${Math.round(fraction * 100)}%`;
+        status.textContent = `Loading the text reader… ${Math.round(fraction * 100)}%`;
       }
     };
-    status.textContent = 'Loading the number reader…';
+    status.textContent = 'Loading the text reader…';
     await reader.load();
-    if (id === scanId) await scanLoop(id);
+    if (id === scanId) await scanLoop(id, capture);
   } catch (error) {
     console.error(error);
     if (id !== scanId) return;
     backToStart(
       error instanceof CameraError
         ? error.message
-        : 'The number reader didn’t load or stopped working. Check your connection, then try again.',
+        : 'The text reader didn’t load or stopped working. Check your connection, then try again.',
     );
   } finally {
     openButton.disabled = false;
@@ -134,38 +156,86 @@ function frameEvidence(): Promise<Evidence> {
   });
 }
 
-async function scanLoop(id: number) {
+/** Reads the text inside the guide, from a new frame. */
+function readGuide(): Promise<TextLine[]> {
+  grabFrame();
+  const { x, y, width, height } = guideRegion(video, guide);
+  return reader.read(frameContext.getImageData(x, y, width, height), LIVE);
+}
+
+const wholeFrame = () => frameContext.getImageData(0, 0, frame.width, frame.height);
+
+async function scanLoop(id: number, current: Capture) {
   while (id === scanId) {
     if (document.hidden || !video.videoWidth) {
       await new Promise((resolve) => setTimeout(resolve, 250));
       continue;
     }
-    grabFrame();
-    const { x, y, width, height } = guideRegion(video, guide);
-    const lines = await reader.read(frameContext.getImageData(x, y, width, height));
-    if (id !== scanId) return;
-
-    const readings = lines
-      .map((line) => capture.type.parse(line.text, line.confidence))
-      .filter((reading): reading is Reading => reading !== null);
-    await keepBestFrames(readings);
-    if (id !== scanId) return;
-
-    const taken = takenValues();
-    const [accepted] = tracker.observe(readings, taken);
-    const pending = readings.find((reading) => !taken.includes(reading.value));
-    guide.classList.toggle('found', Boolean(pending));
-    if (accepted) {
-      fillNextSlot({
-        value: accepted,
-        edited: false,
-        evidence: bestFrames.get(accepted)?.evidence ?? null,
-      });
-    } else {
-      showScanStatus(pending?.value);
-    }
+    if (current.kind === 'text') await scanText(id, current);
+    else await scanNumbers(id, current);
     // Let the page paint and handle taps between frames.
     await new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+}
+
+async function scanText(id: number, current: TextCapture) {
+  if (textCaptureRequested) return captureText(id, current);
+  grabFrame();
+  const count = toSections(await reader.read(wholeFrame(), LIVE)).length;
+  if (id !== scanId || textCaptureRequested) return;
+  setStatus(count ? 'Text found. Hold steady and tap Capture.' : 'Point at some text');
+}
+
+/** Reads the sharpest of a few frames, and keeps that frame as the screenshot. */
+async function captureText(id: number, current: TextCapture) {
+  let best: { image: ImageData; sharpness: number } | null = null;
+  for (let i = 0; i < FRAMES_PER_TEXT_CAPTURE; i++) {
+    grabFrame();
+    const image = wholeFrame();
+    const score = sharpness(image);
+    if (!best || score > best.sharpness) {
+      best = { image, sharpness: score };
+      current.evidence = await frameEvidence();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    if (id !== scanId) return;
+  }
+  current.sections = toSections(await reader.read(best!.image, DETAILED));
+  if (id === scanId) finish();
+}
+
+/** Mean brightness change between neighbouring pixels; motion blur lowers it. */
+function sharpness({ data, width }: ImageData): number {
+  let sum = 0;
+  const below = width * 4;
+  // Green stands in for brightness, and every third pixel is plenty.
+  for (let i = 1; i + below < data.length; i += 12) {
+    sum += Math.abs(data[i] - data[i + 4]) + Math.abs(data[i] - data[i + below]);
+  }
+  return sum / data.length;
+}
+
+async function scanNumbers(id: number, current: NumbersCapture) {
+  const lines = await readGuide();
+  if (id !== scanId) return;
+  const readings = lines
+    .map((line) => parseNumber(current.config, line.text, line.confidence))
+    .filter((reading): reading is Reading => reading !== null);
+  await keepBestFrames(readings);
+  if (id !== scanId) return;
+
+  const taken = Object.values(current.slots).flatMap((slot) => (slot?.value ? [slot.value] : []));
+  const [accepted] = tracker.observe(readings, taken);
+  const pending = readings.find((reading) => !taken.includes(reading.value));
+  guide.classList.toggle('found', Boolean(pending));
+  if (accepted) {
+    fillNextSlot(current, {
+      value: accepted,
+      edited: false,
+      evidence: bestFrames.get(accepted)?.evidence ?? null,
+    });
+  } else {
+    showNumberStatus(current, pending?.value);
   }
 }
 
@@ -181,31 +251,47 @@ async function keepBestFrames(readings: Reading[]) {
   for (const value of bestFrames.keys()) if (!current.has(value)) bestFrames.delete(value);
 }
 
-function showScanStatus(reading?: string) {
-  const slot = nextSlot();
-  if (!slot) return;
-  const text = reading
-    ? `Reading ${reading}. Hold steady.`
-    : `${capture.type.hint}: ${slot.label.toLowerCase()}`;
+function setStatus(text: string) {
   // Rewriting the same text would make screen readers repeat it.
   if (status.textContent !== text) status.textContent = text;
 }
 
-function fillNextSlot(filled: FilledSlot) {
-  const slot = nextSlot();
+function showNumberStatus(current: NumbersCapture, reading?: string) {
+  const slot = nextSlot(current);
   if (!slot) return;
-  capture.slots[slot.key] = filled;
+  setStatus(
+    reading
+      ? `Reading ${reading}. Hold steady.`
+      : `${current.config.hint}: ${slot.label.toLowerCase()}`,
+  );
+}
+
+function fillNextSlot(current: NumbersCapture, filled: FilledSlot) {
+  const slot = nextSlot(current);
+  if (!slot) return;
+  current.slots[slot.key] = filled;
   navigator.vibrate?.(80);
-  renderSlots();
-  if (nextSlot()) showScanStatus();
+  renderScanPanel();
+  if (nextSlot(current)) showNumberStatus(current);
   else finish();
 }
 
-function renderSlots() {
-  const next = nextSlot();
+function renderScanPanel() {
+  const isText = capture.kind === 'text';
+  $('scan').classList.toggle('text', isText);
+  $('slots').hidden = isText;
+  $('finish').hidden = isText;
+  shutter.textContent = isText ? 'Capture' : 'Take photo, type number';
+  shutter.classList.toggle('primary', isText);
+  shutter.disabled = !stream || textCaptureRequested;
+  if (capture.kind === 'numbers') renderSlots(capture);
+}
+
+function renderSlots(current: NumbersCapture) {
+  const next = nextSlot(current);
   $('slots').replaceChildren(
-    ...capture.type.slots.map((slot) => {
-      const filled = capture.slots[slot.key];
+    ...current.config.slots.map((slot) => {
+      const filled = current.slots[slot.key];
       const item = document.createElement('li');
       item.classList.toggle('next', slot === next);
       if (filled) {
@@ -213,9 +299,9 @@ function renderSlots() {
         clear.textContent = 'Redo';
         clear.setAttribute('aria-label', `Redo ${slot.label.toLowerCase()}`);
         clear.onclick = () => {
-          capture.slots[slot.key] = null;
+          current.slots[slot.key] = null;
           tracker.reset();
-          renderSlots();
+          renderSlots(current);
         };
         item.append(clear);
       }
@@ -229,9 +315,8 @@ function renderSlots() {
       return item;
     }),
   );
-  shutter.disabled = !stream;
-  $<HTMLButtonElement>('finish').disabled = capture.type.slots.some(
-    (slot) => !slot.optional && !capture.slots[slot.key],
+  $<HTMLButtonElement>('finish').disabled = current.config.slots.some(
+    (slot) => !slot.optional && !current.slots[slot.key],
   );
 }
 
@@ -247,25 +332,67 @@ function finish() {
 function renderResult() {
   imageUrls.forEach((url) => URL.revokeObjectURL(url));
   imageUrls = [];
-  $('result-title').textContent = capture.type.label;
-  $('swap').hidden = capture.type.slots.length !== 2;
-  $('cars').replaceChildren(...capture.type.slots.map(({ key, label }) => renderSlotResult(key, label)));
+  const current = capture;
+  $('result-title').textContent = current.config.label;
+  $('swap').hidden = current.kind === 'text' || current.config.slots.length !== 2;
+  $('found').replaceChildren(
+    ...(current.kind === 'text'
+      ? [renderTextResult(current)]
+      : current.config.slots.map(({ key, label }) => renderSlotResult(current, key, label))),
+  );
   renderOutput();
 }
 
-function renderSlotResult(key: string, labelText: string): HTMLElement {
+function screenshot({ image }: Evidence, alt: string): HTMLImageElement {
+  const url = URL.createObjectURL(image);
+  imageUrls.push(url);
+  const element = document.createElement('img');
+  element.src = url;
+  element.alt = alt;
+  return element;
+}
+
+function saveButton(evidence: Evidence, name: () => string): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.textContent = 'Save screenshot';
+  button.onclick = () => saveScreenshot(evidence, name());
+  return button;
+}
+
+function renderTextResult(current: TextCapture): HTMLElement {
+  const result = document.createElement('section');
+  result.className = 'text-result';
+  if (current.evidence) {
+    const shot = document.createElement('div');
+    shot.className = 'shot-full';
+    shot.append(screenshot(current.evidence, 'Screenshot the text was read from'));
+    result.append(shot, saveButton(current.evidence, () => 'text'));
+  }
+  const label = document.createElement('label');
+  label.htmlFor = 'sections';
+  label.textContent = current.sections.length
+    ? 'Text found, one section per line'
+    : 'No text found. Type it here, one section per line, or try a new capture.';
+  const input = document.createElement('textarea');
+  input.id = 'sections';
+  input.value = current.sections.join('\n');
+  input.rows = Math.min(12, Math.max(3, current.sections.length + 1));
+  input.oninput = () => {
+    current.sections = input.value.split('\n').map((line) => line.trim()).filter(Boolean);
+    renderOutput();
+  };
+  result.append(label, input);
+  return result;
+}
+
+function renderSlotResult(current: NumbersCapture, key: string, labelText: string): HTMLElement {
   const row = document.createElement('section');
   row.className = 'car';
-  const evidence = capture.slots[key]?.evidence;
+  const evidence = current.slots[key]?.evidence;
   const shot = document.createElement('div');
   shot.className = 'shot';
   if (evidence) {
-    const url = URL.createObjectURL(evidence.image);
-    imageUrls.push(url);
-    const image = document.createElement('img');
-    image.src = url;
-    image.alt = `Screenshot for ${labelText.toLowerCase()}`;
-    shot.append(image);
+    shot.append(screenshot(evidence, `Screenshot for ${labelText.toLowerCase()}`));
   } else {
     shot.classList.add('none', 'quiet');
     shot.textContent = 'No screenshot';
@@ -279,18 +406,18 @@ function renderSlotResult(key: string, labelText: string): HTMLElement {
   input.inputMode = 'numeric';
   input.autocomplete = 'off';
   input.placeholder = 'None';
-  input.value = capture.slots[key]?.value ?? '';
+  input.value = current.slots[key]?.value ?? '';
   const note = document.createElement('p');
   note.className = 'quiet';
   const renderNote = () => {
-    const value = capture.slots[key]?.value;
+    const value = current.slots[key]?.value;
     note.textContent = value
-      ? (capture.type.describe(value) ?? 'Not a number this type recognizes. Check it.')
+      ? (rangeLabel(current.config, value) ?? 'Not a number this type recognizes. Check it.')
       : '';
   };
   input.oninput = () => {
-    capture.slots[key] = {
-      evidence: capture.slots[key]?.evidence ?? null,
+    current.slots[key] = {
+      evidence: current.slots[key]?.evidence ?? null,
       value: input.value.trim(),
       edited: true,
     };
@@ -301,10 +428,7 @@ function renderSlotResult(key: string, labelText: string): HTMLElement {
   row.append(shot, label, input, note);
 
   if (evidence) {
-    const save = document.createElement('button');
-    save.textContent = 'Save screenshot';
-    save.onclick = () => saveScreenshot(evidence, `${key}-${capture.slots[key]?.value || 'unread'}`);
-    row.append(save);
+    row.append(saveButton(evidence, () => `${key}-${current.slots[key]?.value || 'unread'}`));
   }
   return row;
 }
@@ -344,19 +468,28 @@ async function copyOutput() {
 
 // --- Wiring -----------------------------------------------------------------
 
-typeSelect.append(...extractTypes.map((type) => new Option(type.label, type.id)));
+typeSelect.append(...extractConfigs.map((config) => new Option(config.label, config.id)));
 openButton.onclick = startScan;
 $('cancel').onclick = () => backToStart();
 $('finish').onclick = finish;
 shutter.onclick = async () => {
+  const current = capture;
+  if (current.kind === 'text') {
+    textCaptureRequested = true;
+    shutter.disabled = true;
+    setStatus('Reading the text. Hold steady.');
+    return;
+  }
   const id = scanId;
   grabFrame();
   const evidence = await frameEvidence();
-  if (id === scanId) fillNextSlot({ value: '', edited: true, evidence });
+  if (id === scanId) fillNextSlot(current, { value: '', edited: true, evidence });
 };
 $('swap').onclick = () => {
-  const [a, b] = capture.type.slots;
-  [capture.slots[a.key], capture.slots[b.key]] = [capture.slots[b.key], capture.slots[a.key]];
+  if (capture.kind !== 'numbers') return;
+  const { config, slots } = capture;
+  const [a, b] = config.slots;
+  [slots[a.key], slots[b.key]] = [slots[b.key], slots[a.key]];
   renderResult();
 };
 $('copy').onclick = copyOutput;

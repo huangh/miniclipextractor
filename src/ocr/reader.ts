@@ -1,4 +1,4 @@
-import type { TextLine, WorkerRequest, WorkerResponse } from './types';
+import type { ReadOptions, TextLine, WorkerRequest, WorkerResponse } from './types';
 
 /** Reads text on the device, in a worker so the camera preview stays smooth. */
 export class TextReader {
@@ -59,12 +59,12 @@ export class TextReader {
     });
   }
 
-  read(image: ImageData): Promise<TextLine[]> {
+  read(image: ImageData, options: ReadOptions): Promise<TextLine[]> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       const { data, width, height } = image;
-      this.send({ kind: 'read', id, image: { data, width, height } }, [data.buffer]);
+      this.send({ kind: 'read', id, image: { data, width, height }, options }, [data.buffer]);
     });
   }
 

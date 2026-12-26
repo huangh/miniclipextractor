@@ -4,19 +4,19 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#0d1512" />
-    <title>Consist camera</title>
+    <title>Text camera</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2300843d'/><path d='M7 12V7h5M20 7h5v5M25 20v5h-5M12 25H7v-5' fill='none' stroke='white' stroke-width='3'/></svg>" />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <main id="start" class="screen">
-      <h1>Consist camera</h1>
-      <p>Point your camera at each car number to get the consist as text you can copy.</p>
+      <h1>Text camera</h1>
+      <p>Point your camera at something to get its text as JSON you can copy.</p>
       <label for="type">What to extract</label>
       <select id="type"></select>
       <button id="open-camera" class="primary">Start camera</button>
       <p id="start-error" class="error" role="alert" hidden></p>
-      <p class="quiet">Numbers are read on this device. No video or photos are uploaded.</p>
+      <p class="quiet">Text is read on this device. No video or photos are uploaded.</p>
     </main>
 
     <main id="scan" class="screen" hidden>
@@ -30,7 +30,7 @@
         <p id="status" role="status"></p>
         <ol id="slots"></ol>
         <div class="row">
-          <button id="shutter">Take photo, type number</button>
+          <button id="shutter"></button>
           <button id="finish" class="primary">Finish</button>
         </div>
       </div>
@@ -38,8 +38,8 @@
 
     <main id="result" class="screen" hidden>
       <h1 id="result-title"></h1>
-      <div id="cars"></div>
-      <button id="swap">Swap lead and trailing</button>
+      <div id="found"></div>
+      <button id="swap">Swap order</button>
       <h2>Output</h2>
       <pre id="output" tabindex="0"></pre>
       <button id="copy" class="primary">Copy output</button>

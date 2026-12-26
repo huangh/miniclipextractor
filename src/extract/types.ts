@@ -3,33 +3,31 @@ export interface Reading {
   confidence: number;
 }
 
-export interface Slot {
-  key: string;
+/** Reads every section of text in view, from top to bottom. */
+export interface TextConfig {
+  kind: 'text';
+  id: string;
   label: string;
-  /** Whether a capture can finish without this slot. */
-  optional?: boolean;
 }
 
-export interface SlotValue {
-  value: string;
-  /** True when a person typed or corrected the value. */
-  edited: boolean;
-}
-
-/**
- * One kind of thing the camera can extract. To support another line or label,
- * add an ExtractType and list it in `extractTypes`; nothing else needs to change.
- */
-export interface ExtractType {
+/** Reads one number per slot, in order, and locks each once it is certain. */
+export interface NumbersConfig {
+  kind: 'numbers';
   id: string;
   label: string;
   hint: string;
-  /** Filled in order, one distinct value each. */
-  slots: Slot[];
-  /** Finds a value of this type in one line of recognized text. */
-  parse(text: string, confidence: number): Reading | null;
-  /** Short note about a value, such as the car model. Null when it isn't recognized. */
-  describe(value: string): string | null;
-  /** Builds the object that is copied out. Slots with no value are null. */
-  output(values: Record<string, SlotValue | null>): Record<string, unknown>;
+  digits: number;
+  /** Only numbers inside one of these ranges are accepted. */
+  ranges: { label: string; from: number; to: number }[];
+  /** Filled in order, one distinct number each. */
+  slots: {
+    key: string;
+    label: string;
+    /** Whether a capture can finish without this slot. */
+    optional?: boolean;
+  }[];
+  /** What the output calls a number and the label of its range. */
+  outputKeys: { number: string; range: string };
 }
+
+export type ExtractConfig = TextConfig | NumbersConfig;

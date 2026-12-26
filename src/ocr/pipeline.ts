@@ -1,5 +1,5 @@
 import { corners, minAreaRect, type RotatedRect } from './geometry';
-import type { Pixels, Point, TextLine } from './types';
+import type { Pixels, Point, ReadOptions, TextLine } from './types';
 
 /** Runs one model: takes a 1x3xHxW input, returns the output and its shape. */
 export type RunModel = (
@@ -7,13 +7,11 @@ export type RunModel = (
   dims: [number, number, number, number],
 ) => Promise<{ data: Float32Array; dims: readonly number[] }>;
 
-const DET_MAX_SIDE = 640;
 const DET_THRESHOLD = 0.3;
 const DET_BOX_SCORE = 0.5;
 const DET_MIN_SIDE = 4;
 // The detector marks a shrunken core of each line; this grows it back.
 const UNCLIP_RATIO = 1.6;
-const MAX_LINES = 12;
 
 const REC_HEIGHT = 48;
 const REC_MIN_WIDTH = 160;
@@ -160,8 +158,13 @@ export function decode(
   return { text: text.trim(), confidence: kept ? sum / kept : 0 };
 }
 
-export async function readText(image: Pixels, det: RunModel, rec: RunModel): Promise<TextLine[]> {
-  const shrink = Math.min(1, DET_MAX_SIDE / Math.max(image.width, image.height));
+export async function readText(
+  image: Pixels,
+  det: RunModel,
+  rec: RunModel,
+  { maxSide, maxLines }: ReadOptions,
+): Promise<TextLine[]> {
+  const shrink = Math.min(1, maxSide / Math.max(image.width, image.height));
   // The detector needs sides that are multiples of 32.
   const dw = Math.max(32, Math.round((image.width * shrink) / 32) * 32);
   const dh = Math.max(32, Math.round((image.height * shrink) / 32) * 32);
@@ -183,7 +186,7 @@ export async function readText(image: Pixels, det: RunModel, rec: RunModel): Pro
     // Text that reads upright is wider than tall; skip poles, edges and panel gaps.
     .filter((r) => r.width > r.height * 0.8)
     .sort((a, b) => b.height - a.height)
-    .slice(0, MAX_LINES);
+    .slice(0, maxLines);
 
   const lines: TextLine[] = [];
   for (const region of regions) {

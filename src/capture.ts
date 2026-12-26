@@ -1,4 +1,5 @@
-import type { ExtractType, SlotValue } from './extract/types';
+import { rangeLabel } from './extract/numbers';
+import type { ExtractConfig, NumbersConfig, TextConfig } from './extract/types';
 
 export interface Evidence {
   /** The full camera frame, as a JPEG. */
@@ -6,26 +7,44 @@ export interface Evidence {
   takenAt: Date;
 }
 
-export interface FilledSlot extends SlotValue {
+export interface FilledSlot {
+  value: string;
+  /** True when a person typed or corrected the value. */
+  edited: boolean;
   evidence: Evidence | null;
+}
+
+export interface TextCapture {
+  kind: 'text';
+  config: TextConfig;
+  capturedAt: Date;
+  sections: string[];
+  evidence: Evidence | null;
+}
+
+export interface NumbersCapture {
+  kind: 'numbers';
+  config: NumbersConfig;
+  capturedAt: Date;
+  slots: Record<string, FilledSlot | null>;
 }
 
 /**
  * Everything one capture produced. Held in memory only for now; this is the
  * object to save once captures are stored along with their screenshots.
  */
-export interface Capture {
-  type: ExtractType;
-  capturedAt: Date;
-  slots: Record<string, FilledSlot | null>;
-}
+export type Capture = TextCapture | NumbersCapture;
 
-export function newCapture(type: ExtractType): Capture {
-  return {
-    type,
-    capturedAt: new Date(),
-    slots: Object.fromEntries(type.slots.map((slot) => [slot.key, null])),
-  };
+export function newCapture(config: TextConfig): TextCapture;
+export function newCapture(config: NumbersConfig): NumbersCapture;
+export function newCapture(config: ExtractConfig): Capture;
+export function newCapture(config: ExtractConfig): Capture {
+  const capturedAt = new Date();
+  if (config.kind === 'text') {
+    return { kind: 'text', config, capturedAt, sections: [], evidence: null };
+  }
+  const slots = Object.fromEntries(config.slots.map((slot) => [slot.key, null]));
+  return { kind: 'numbers', config, capturedAt, slots };
 }
 
 /** ISO 8601 in local time with its UTC offset, to the second. */
@@ -37,14 +56,26 @@ export function localTimestamp(date: Date): string {
   return `${local}${offset < 0 ? '-' : '+'}${pad(Math.floor(size / 60))}:${pad(size % 60)}`;
 }
 
-/** The string to copy: one line of JSON. */
+/** The JSON string to copy. */
 export function toOutputString(capture: Capture): string {
-  const values = Object.fromEntries(
-    Object.entries(capture.slots).map(([key, slot]) => [key, slot?.value ? slot : null]),
-  );
+  if (capture.kind === 'text') return JSON.stringify(capture.sections, null, 2);
+
+  const { config, slots } = capture;
+  const values = config.slots.map(({ key }) => {
+    const slot = slots[key];
+    if (!slot?.value) return [key, null];
+    return [
+      key,
+      {
+        [config.outputKeys.number]: slot.value,
+        [config.outputKeys.range]: rangeLabel(config, slot.value),
+        ...(slot.edited ? { edited: true } : {}),
+      },
+    ];
+  });
   return JSON.stringify({
-    type: capture.type.id,
-    ...capture.type.output(values),
+    type: config.id,
+    ...Object.fromEntries(values),
     capturedAt: localTimestamp(capture.capturedAt),
   });
 }

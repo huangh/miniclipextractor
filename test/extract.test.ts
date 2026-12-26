@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { newCapture, toOutputString } from '../src/capture';
-import { anyNumber } from '../src/extract/anyNumber';
-import { greenLineConsist } from '../src/extract/greenLine';
+import { extractConfigs } from '../src/extract/configs';
+import { parseNumber } from '../src/extract/numbers';
+import { toSections } from '../src/extract/sections';
 import { Tracker } from '../src/extract/tracker';
+import type { NumbersConfig } from '../src/extract/types';
+import type { TextLine } from '../src/ocr/types';
 
-const read = (text: string) => greenLineConsist.parse(text, 1)?.value ?? null;
+const greenLine = extractConfigs.find((c) => c.id === 'green_line_consist') as NumbersConfig;
+const read = (text: string) => parseNumber(greenLine, text, 1)?.value ?? null;
 
 describe('Green Line car numbers', () => {
   it.each([
@@ -21,13 +25,58 @@ describe('Green Line car numbers', () => {
   );
 
   it('trusts a corrected reading less', () => {
-    expect(greenLineConsist.parse('38S0', 1)!.confidence).toBeLessThan(1);
+    expect(parseNumber(greenLine, '38S0', 1)!.confidence).toBeLessThan(1);
   });
 });
 
-it('reads any number of 2 to 8 digits', () => {
-  expect(anyNumber.parse('Bus 0712', 1)?.value).toBe('0712');
-  expect(anyNumber.parse('123456789', 1)).toBeNull();
+describe('text sections', () => {
+  const line = (text: string, x: number, y: number, w: number, h: number, confidence = 0.95): TextLine => ({
+    text,
+    confidence,
+    box: [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }],
+  });
+
+  it('lists separate sections from top to bottom', () => {
+    expect(
+      toSections([line('EXIT', 0, 400, 90, 30), line('Platform 2', 0, 0, 200, 40), line('3850', 300, 200, 90, 30)]),
+    ).toEqual(['Platform 2', '3850', 'EXIT']);
+  });
+
+  it('joins the lines of a paragraph', () => {
+    expect(
+      toSections([line('second line', 5, 34, 180, 30), line('First line and', 0, 0, 200, 30)]),
+    ).toEqual(['First line and second line']);
+  });
+
+  it('joins words on a row but keeps columns apart', () => {
+    expect(
+      toSections([line('GATE', 0, 2, 80, 30), line('B12', 95, 0, 60, 30), line('10:45', 400, 1, 90, 30)]),
+    ).toEqual(['GATE B12', '10:45']);
+  });
+
+  it('reads a tilted row from left to right', () => {
+    const tilted = (text: string, x: number, y: number): TextLine => {
+      const at = (u: number, v: number) => ({
+        x: u * Math.cos(-0.1) - v * Math.sin(-0.1),
+        y: u * Math.sin(-0.1) + v * Math.cos(-0.1),
+      });
+      return { text, confidence: 0.95, box: [at(x, y), at(x + 90, y), at(x + 90, y + 30), at(x, y + 30)] };
+    };
+    expect(
+      toSections([tilted('$4.25', 500, 88), tilted('Bagel', 0, 90), tilted('$3.50', 500, 0), tilted('Coffee', 0, 2)]),
+    ).toEqual(['Coffee', '$3.50', 'Bagel', '$4.25']);
+  });
+
+  it('keeps a heading apart from smaller text under it', () => {
+    expect(toSections([line('SALE', 0, 0, 300, 90), line('Ends Friday', 0, 95, 150, 25)])).toEqual([
+      'SALE',
+      'Ends Friday',
+    ]);
+  });
+
+  it('drops noise', () => {
+    expect(toSections([line('--', 0, 0, 40, 20), line('x7', 0, 100, 40, 20, 0.3)])).toEqual([]);
+  });
 });
 
 describe('Tracker', () => {
@@ -74,10 +123,16 @@ describe('Tracker', () => {
 });
 
 describe('output string', () => {
+  it('is a plain JSON list for text', () => {
+    const capture = newCapture({ kind: 'text', id: 'text', label: 'All text' });
+    capture.sections = ['Platform 2', 'Say "hi"'];
+    expect(JSON.parse(toOutputString(capture))).toEqual(['Platform 2', 'Say "hi"']);
+  });
+
   const evidence = null;
 
   it('names the lead and trailing cars', () => {
-    const capture = newCapture(greenLineConsist);
+    const capture = newCapture(greenLine);
     capture.slots.lead = { value: '3850', edited: false, evidence };
     capture.slots.trailing = { value: '3672', edited: true, evidence };
     expect(JSON.parse(toOutputString(capture))).toEqual({
@@ -89,7 +144,7 @@ describe('output string', () => {
   });
 
   it('uses null for a car with no number', () => {
-    const capture = newCapture(greenLineConsist);
+    const capture = newCapture(greenLine);
     capture.slots.lead = { value: '4002', edited: false, evidence };
     capture.slots.trailing = { value: '', edited: true, evidence };
     expect(JSON.parse(toOutputString(capture)).trailing).toBeNull();

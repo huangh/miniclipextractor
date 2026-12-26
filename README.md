@@ -1,19 +1,20 @@
 # miniclipextractor
 
-A browser tool that reads numbers from a live camera view and gives you a structured string to copy. The default extract type is a Green Line consist: the lead car and the trailing car.
+A browser tool that reads text from a live camera view and gives you JSON to copy. It runs entirely in the browser: there is no server, and video and screenshots are never uploaded. The text reader (PaddleOCR models) is downloaded from the site itself, then runs on the device.
 
-1. Open the site and choose what to extract.
-2. Start the camera and allow access.
-3. Point at the lead car's number until it locks, then at the trailing car's number.
-4. Check the result, then copy the output or save the screenshots.
+Choose what to extract, start the camera, and point it at the target. The result shows the screenshot it came from, and you can correct the text before copying. Screenshots are lost when the page closes unless you save them.
+
+**All text** (default) lists each section of text in view, from top to bottom. Neighbouring lines of similar size count as one section.
+
+```json
+["Riverside Cafe", "Open daily from 7:30 am until 4:00 pm.", "Coffee", "$3.50"]
+```
+
+**MBTA Green Line consist** reads the lead car's number, then the trailing car's, and locks each once it is certain. A car with no number is `null`, and a number typed or corrected by hand has `"edited":true`.
 
 ```json
 {"type":"green_line_consist","lead":{"car":"3850","model":"Type 8"},"trailing":{"car":"3672","model":"Type 7"},"capturedAt":"2026-12-26T13:25:32-07:00"}
 ```
-
-The first car read is the lead car; a button on the result swaps them. A car with no number is `null`, and a number typed or corrected by hand has `"edited":true`.
-
-Text is read on the device with PaddleOCR models. Video and screenshots are never uploaded, and screenshots are lost when the page closes.
 
 ## Develop
 
@@ -27,9 +28,8 @@ Browsers only open the camera on `https` or `localhost`, so a phone can't use th
 
 ## Change what is extracted
 
-- Car number ranges: `GREEN_LINE_FLEET` in `src/extract/greenLine.ts`, from [Wikipedia's fleet table](https://en.wikipedia.org/wiki/MBTA_Green_Line).
-- New extract type: add an `ExtractType` (`src/extract/types.ts`) and list it in `src/extract/index.ts`.
-- Storing captures: `Capture` in `src/capture.ts` holds the values and screenshots together.
+- Extract types are settings in `src/extract/configs.ts`; the first is the default. Another set of numbers, such as a different fleet, only needs a new entry there. The Green Line ranges come from [Wikipedia's fleet table](https://en.wikipedia.org/wiki/MBTA_Green_Line).
+- Storing captures: `Capture` in `src/capture.ts` holds the results and screenshots together.
 
 ## Deploy
 
